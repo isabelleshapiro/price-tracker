@@ -246,18 +246,71 @@ func parseProductJSONLD(raw string) (*ScrapeResult, error) {
 		return nil, err
 	}
 
-	// must be a Product type
+	// accept Product and ProductGroup (used by e.g. Lululemon)
 	var typ string
 	if t, ok := data["@type"]; ok {
 		json.Unmarshal(t, &typ)
 	}
-	if !strings.EqualFold(typ, "product") {
+	if !strings.EqualFold(typ, "product") && !strings.EqualFold(typ, "productgroup") {
 		return nil, fmt.Errorf("not a Product JSON-LD block")
 	}
 
 	var name string
 	if n, ok := data["name"]; ok {
 		json.Unmarshal(n, &name)
+	}
+
+	// Lululemon and similar use ProductGroup with hasVariant containing nested Products
+	if hasVariantRaw, ok := data["hasVariant"]; ok {
+		var variants []map[string]json.RawMessage
+		if err := json.Unmarshal(hasVariantRaw, &variants); err == nil {
+			for _, v := range variants {
+				offersRaw, ok := v["offers"]
+				if !ok {
+					continue
+				}
+				type offer struct {
+					Price         interface{} `json:"price"`
+					PriceCurrency string      `json:"priceCurrency"`
+				}
+				var single offer
+				if err := json.Unmarshal(offersRaw, &single); err == nil && single.Price != nil {
+					var priceStr string
+					switch val := single.Price.(type) {
+					case float64:
+						priceStr = fmt.Sprintf("%f", val)
+					case string:
+						priceStr = val
+					}
+					if price, ok := parsePrice(priceStr); ok {
+						currency := single.PriceCurrency
+						if currency == "" {
+							currency = "USD"
+						}
+						return &ScrapeResult{Name: name, Price: price, Currency: currency}, nil
+					}
+				}
+				var many []offer
+				if err := json.Unmarshal(offersRaw, &many); err == nil {
+					for _, o := range many {
+						var priceStr string
+						switch val := o.Price.(type) {
+						case float64:
+							priceStr = fmt.Sprintf("%f", val)
+						case string:
+							priceStr = val
+						}
+						if price, ok := parsePrice(priceStr); ok {
+							currency := o.PriceCurrency
+							if currency == "" {
+								currency = "USD"
+							}
+							return &ScrapeResult{Name: name, Price: price, Currency: currency}, nil
+						}
+					}
+				}
+			}
+		}
 	}
 
 	offersRaw, ok := data["offers"]
@@ -313,18 +366,34 @@ func parseProductJSONLD(raw string) (*ScrapeResult, error) {
 
 // ── Scrapfly fallback ─────────────────────────────────────────────────────────
 
-// scrapeScrapfly sends the URL to Scrapfly's API with anti-scraping protection
-// (asp=true) and JavaScript rendering (render_js=true) enabled. This handles
-// sites that use Akamai (eBay), Cloudflare JS challenges, and JS-rendered prices.
+// scrapeScrapfly sends the URL to Scrapfly's API. It first tries with just
+// asp=true (5 credits) — enough for eBay and Lululemon where the price is
+// server-rendered but bot-protected. If no price is found it retries with
+// render_js=true (10 credits) for sites like Abercrombie where the price is
+// injected by JavaScript after load.
 func scrapeScrapfly(rawURL string) (*ScrapeResult, error) {
 	if scrapflyAPIKey == "" {
 		return nil, fmt.Errorf("SCRAPFLY_API_KEY not set")
 	}
 
+	result, err := scrapflyFetch(rawURL, false)
+	if err == nil {
+		return result, nil
+	}
+	log.Printf("[scraper] scrapfly asp-only failed (%v), retrying with render_js", err)
+	return scrapflyFetch(rawURL, true)
+}
+
+func scrapflyFetch(rawURL string, renderJS bool) (*ScrapeResult, error) {
+	jsParam := ""
+	if renderJS {
+		jsParam = "&render_js=true"
+	}
 	apiURL := fmt.Sprintf(
-		"https://api.scrapfly.io/scrape?key=%s&url=%s&asp=true&render_js=true&country=us",
+		"https://api.scrapfly.io/scrape?key=%s&url=%s&asp=true%s&country=us",
 		scrapflyAPIKey,
 		url.QueryEscape(rawURL),
+		jsParam,
 	)
 
 	// Scrapfly with render_js=true can take up to 30s, so use a longer timeout
@@ -372,13 +441,21 @@ func scrapeScrapfly(rawURL string) (*ScrapeResult, error) {
 
 	html := envelope.Result.Content
 
-	// try JSON-LD first on the rendered HTML
+	// debug: log JSON-LD blocks and a snippet of the HTML
 	re := regexp.MustCompile(`(?i)<script[^>]+type=["']application/ld\+json["'][^>]*>([\s\S]*?)</script>`)
-	for _, m := range re.FindAllStringSubmatch(html, -1) {
+	matches := re.FindAllStringSubmatch(html, -1)
+	log.Printf("[scraper] scrapfly: found %d JSON-LD blocks", len(matches))
+	for i, m := range matches {
+		log.Printf("[scraper] scrapfly JSON-LD block %d: %.2000s", i, m[1])
 		if result, err := parseProductJSONLD(m[1]); err == nil {
 			return result, nil
 		}
 	}
+	snippet := html
+	if len(snippet) > 3000 {
+		snippet = snippet[:3000]
+	}
+	log.Printf("[scraper] scrapfly HTML snippet:\n%s", snippet)
 
 	// try itemprop
 	priceStr := extractRegex(html, `itemprop="price"[^>]*content="([^"]+)"`)

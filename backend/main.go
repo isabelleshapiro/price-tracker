@@ -4,6 +4,7 @@ import (
 	"log"
 	"net/http"
 
+	"price-tracker/checker"
 	"price-tracker/db"
 	"price-tracker/handlers"
 
@@ -11,8 +12,10 @@ import (
 )
 
 func main() {
-	// open (or create) the SQLite database file in the current directory
 	db.Init("./price_tracker.db")
+
+	// start the background daily price checker
+	checker.Start()
 
 	mux := http.NewServeMux()
 

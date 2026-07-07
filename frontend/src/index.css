@@ -2,5 +2,10 @@
 
 body {
   margin: 0;
-  background-color: #f9fafb;
+  background-color: #070714;
+}
+
+@keyframes border-beam {
+  from { background-position: 0 center; }
+  to   { background-position: -200% center; }
 }
